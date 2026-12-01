@@ -104,18 +104,25 @@ function init() {
 }
 
 function findPush() {
+	// Push itself first (Push / Push2 / Push 3), else any "push" type that
+	// isn't a hack: push-hack's "PushHack" Remote Script must not win.
 	surface = null;
 	surfaceIndex = -1;
+	var loose = null, looseIndex = -1;
 	for (var i = 0; i < 8; i++) {
 		var api = new LiveAPI("control_surfaces " + i);
 		if (!api || api.id == 0) continue;
 		var t = String(api.type);
 		post("kbTakeover: control_surfaces " + i + " = " + t + "\n");
-		if (surface === null && /push/i.test(t)) {
+		if (surface === null && /^push\s*[23]?$/i.test(t)) {
 			surface = api;
 			surfaceIndex = i;
+		} else if (loose === null && /push/i.test(t) && !/hack/i.test(t)) {
+			loose = api;
+			looseIndex = i;
 		}
 	}
+	if (surface === null && loose !== null) { surface = loose; surfaceIndex = looseIndex; }
 	if (surface) post("kbTakeover: using control_surfaces " + surfaceIndex + " (" + surface.type + ")\n");
 }
 

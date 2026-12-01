@@ -208,7 +208,7 @@
       400,
       20
      ],
-     "text": "kbSequencer   v0.24.0 \u00b7 1122.2125",
+     "text": "kbSequencer   v0.25.0 \u00b7 1201.2048",
      "numinlets": 1,
      "numoutlets": 0
     }
@@ -896,7 +896,8 @@
         1
        ],
        "parameter_initial_enable": 1,
-       "parameter_unitstyle": 0
+       "parameter_unitstyle": 0,
+       "parameter_invisible": 1
       }
      }
     }

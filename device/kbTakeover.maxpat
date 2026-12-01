@@ -371,7 +371,7 @@
       400,
       20
      ],
-     "text": "kbSequencer \u00b7 Push takeover test   v0.24.0 \u00b7 1122.2125",
+     "text": "kbSequencer \u00b7 Push takeover test   v0.25.0 \u00b7 1201.2048",
      "numinlets": 1,
      "numoutlets": 0
     }

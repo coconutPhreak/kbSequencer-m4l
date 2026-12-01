@@ -29,15 +29,16 @@ AMXD_MIDI = int.from_bytes(b"mmmm", "big")  # 1835887981
 
 # Shown on every device and printed to the Max Console at load, so it's easy
 # to tell which build is running. VERSION: bump the minor per spec build step.
-VERSION = "0.24.0"
+VERSION = "0.25.0"
 BUILD = datetime.datetime.now().strftime("%m%d.%H%M")  # build time, MMDD.HHMM
 STAMP = f"v{VERSION} · {BUILD}"
 
 
 # Step 6: Push shows device parameters, never a custom screen. These are the
 # display parameters: one per thing an encoder edits. The script sets their
-# values ("set", no output) to show settings or the held step, and puts 8 of
-# them in the device's one Push bank with live.banks. Their own outputs are
+# values ("set", no output) to show settings or the held step, and puts them
+# in the device's Push banks with live.banks (Live 12: one bank; Live 13: one
+# per kbSeq bank, picked on Push's lower display row). Their own outputs are
 # not used: the encoders are grabbed and edit the sequence directly.
 # (key, longname, shortname, kind, lo, hi, units / enum items)
 CONDITIONS = ["always", "1st", "!1st", "pre", "!pre", "1:2", "2:2", "1:3", "2:3", "3:3",
@@ -197,15 +198,18 @@ class Patch:
                      "parameter_initial_enable": 0}})
         self.params[id_] = [name, name, 0]
 
-    def int_param(self, id_, name, rect, pres, lo, hi, initial):
-        """live.numbox as an int Live parameter (format checked against Max-saved devices)."""
+    def int_param(self, id_, name, rect, pres, lo, hi, initial, stored_only=False):
+        """live.numbox as an int Live parameter (format checked against Max-saved devices).
+        stored_only: saved with the Set / presets, not automatable, not in Push banks."""
+        v = {"parameter_longname": name, "parameter_shortname": name,
+             "parameter_type": 1, "parameter_mmin": lo, "parameter_mmax": hi,
+             "parameter_initial": [initial], "parameter_initial_enable": 1,
+             "parameter_unitstyle": 0}
+        if stored_only:
+            v["parameter_invisible"] = 1  # Max: 0 Automated and Stored, 1 Stored Only, 2 Hidden
         self.box(id_, "live.numbox", rect, pres, numinlets=1, numoutlets=2,
                  outlettype=["", "float"], parameter_enable=1, varname=name,
-                 saved_attribute_attributes={"valueof": {
-                     "parameter_longname": name, "parameter_shortname": name,
-                     "parameter_type": 1, "parameter_mmin": lo, "parameter_mmax": hi,
-                     "parameter_initial": [initial], "parameter_initial_enable": 1,
-                     "parameter_unitstyle": 0}})
+                 saved_attribute_attributes={"valueof": v})
         self.params[id_] = [name, name, 0]
 
     def display_param(self, key, longname, shortname, kind, lo, hi, extra, rect, pres=None, initial=None):
@@ -492,7 +496,9 @@ s.wire("dbg_plus", 0, "dbg_out", 0)
 # track passes the bytes whose group+lane match its settings. Fixed names on
 # purpose: renaming send/receive at runtime proved fragile.
 # Channels are still kept on this track's own output.
-s.int_param("group", "Group", [600, 820, 44, 15], [58, 76, 40, 15], 1, 16, 1)
+# Stored Only: a visible parameter outside every bank makes Live add a Push
+# bank for it (Live 13 lists every bank on Push).
+s.int_param("group", "Group", [600, 820, 44, 15], [58, 76, 40, 15], 1, 16, 1, stored_only=True)
 s.comment("c_group", "Group", [650, 820, 40, 20], [10, 74, 46, 18])
 s.wire("t_init", 0, "group", 0)  # make Group report its value at device init
 s.obj("lane_send", "send kbLanes", [600, 960, 80, 22], 1, 0)

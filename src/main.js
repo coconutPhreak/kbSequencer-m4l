@@ -96,6 +96,10 @@ var CONTROL_NAMES = {
 	deleteBtn: "Delete_Button",
 	selectBtn: "Select_Button",
 	display: "Track_State_Buttons",
+	// Live 13 (inside the device): only buttons 2 / 3 are ours (Kick / Bass);
+	// button 1 is Push's own Back, the rest stay Push's too.
+	kickBtn: "Track_State_Button1",
+	bassBtn: "Track_State_Button2",
 	encoders: "Track_Controls",
 	touches: "Track_Control_Touches",
 	octaveUp: "Octave_Up_Button",
@@ -465,6 +469,8 @@ function notifydeleted() {
 	deleting = true;
 	screenTask.cancel();
 	if (viewObs) { viewObs.property = ""; viewObs = null; }
+	if (onObs) { onObs.property = ""; onObs = null; }
+	if (vsObs) { vsObs.property = ""; vsObs = null; }
 	saveTask.cancel();
 	grabTask.cancel();
 	repaintTask.cancel();
@@ -506,23 +512,39 @@ function init() {
 }
 
 function findPush() {
+	// Pick Push itself, not any surface with "push" in its name: e.g. push-hack's
+	// "PushHack" Remote Script in an earlier slot used to win. First choice: a
+	// type that is just Push / Push2 / Push 3; else any "push" type that isn't a
+	// hack. Every surface is printed so the types can be checked.
 	surface = null; surfaceIndex = -1;
+	var loose = null, looseIndex = -1;
 	for (var i = 0; i < 8; i++) {
 		var api = new LiveAPI("control_surfaces " + i);
 		if (!api || api.id == 0) continue;
-		if (surface === null && /push/i.test(String(api.type))) { surface = api; surfaceIndex = i; }
+		var type = String(api.type);
+		post("kbSequencer: control_surfaces " + i + " type '" + type + "'\n");
+		if (surface === null && /^push\s*[23]?$/i.test(type)) { surface = api; surfaceIndex = i; }
+		else if (loose === null && /push/i.test(type) && !/hack/i.test(type)) { loose = api; looseIndex = i; }
 	}
+	if (surface === null && loose !== null) { surface = loose; surfaceIndex = looseIndex; }
+	if (!surface) post("kbSequencer: no Push control surface found\n");
 	if (surface) post("kbSequencer: using control_surfaces " + surfaceIndex + " (" + surface.type + ")\n");
 }
 
 function resolveControls() {
 	controls = {};
 	for (var role in CONTROL_NAMES) {
+		// Live 13: the whole jog wheel stays Push's (moving between devices,
+		// going in and out of one, picking banks); taking even the turn stops
+		// Push's nudges and press. Display row: only Kick / Bass are ours.
+		if (followView && /^jog/.test(role)) continue;
+		if (followView ? role === "display" : (role === "kickBtn" || role === "bassBtn")) continue;
 		var id = toId(surface.call("get_control", CONTROL_NAMES[role]));
 		if (id) controls[role] = { name: CONTROL_NAMES[role], id: id, api: null };
 		else post("kbSequencer: control not found: " + CONTROL_NAMES[role] + "\n");
 	}
 }
+
 
 function setupFocus() {
 	var track = new LiveAPI("this_device canonical_parent");
@@ -531,6 +553,54 @@ function setupFocus() {
 	selObserver = new LiveAPI(onSelectedTrack, "live_set view");
 	selObserver.property = "selected_track";
 	focused = (toId(selObserver.get("selected_track")) === thisTrackId);
+	setupFocusWatch();
+}
+
+// Live 13 device focus. Turning the jog wheel onto this device only shows it
+// (Push keeps its device names on the display row); pressing the jog wheel
+// goes into it (Push's view_state ButtonsVisible turns true) and only then the
+// device takes Push. Nudge left or display button 1 (Push's own Back) steps out;
+// so do showing another device, changing track or switching the device off.
+var onObs = null, vsObs = null, deviceOn = true, entered = false;
+function setEntered(v) {
+	if (v === entered) return;
+	entered = v;
+	if (initialised) defer(updateGrab);
+}
+function watchViewState() {
+	if (vsObs) { vsObs.property = ""; vsObs = null; }
+	if (!surface || !followView) return;
+	vsObs = new LiveAPI(function () { defer(onViewState); }, "id " + surface.id);
+	vsObs.property = "view_state";
+}
+function readViewState() {
+	if (!surface) return null;
+	var vs = flatten(surface.get("view_state")).join(" "), k = vs.indexOf("{");
+	if (k < 0) return null;
+	try { return JSON.parse(vs.slice(k)); } catch (e) { return null; }
+}
+function onViewState() {
+	var o = readViewState();
+	if (!o) return;
+	if (screenViewed) onPushBank(Number(o.BankIndex));
+	setEntered(!!(o.ButtonsVisible && screenViewed));
+}
+function setupFocusWatch() {
+	if (onObs) onObs.property = "";
+	onObs = new LiveAPI(onDeviceOn, "this_device parameters 0"); // Device On
+	onObs.property = "value";
+	deviceOn = Number(onObs.get("value")) !== 0;
+	entered = false;
+	watchViewState();
+}
+function onDeviceOn(args) {
+	var a = flatten(args);
+	if (a[0] !== "value") return;
+	var on = Number(a[a.length - 1]) !== 0;
+	if (on === deviceOn) return;
+	deviceOn = on;
+	if (!on) entered = false;
+	if (initialised) defer(updateGrab);
 }
 
 function onSelectedTrack(args) {
@@ -538,6 +608,7 @@ function onSelectedTrack(args) {
 	if (a[0] !== "selected_track") return;
 	var was = focused;
 	focused = (Number(a[a.length - 1]) === thisTrackId);
+	if (!focused) entered = false;
 	if (was !== focused) defer(updateGrab);
 }
 
@@ -552,7 +623,10 @@ var grabTask = new Task(function () {
 	else showStatus();
 }, this);
 
-function wantGrab() { return !!(surface && enabled && (!followFocus || focused)); }
+// Live 13: "Track selected" also needs Push to be inside this device (see
+// device focus above). Live 12 has no view_device: track only.
+var followView = false;
+function wantGrab() { return !!(surface && enabled && deviceOn && (!followFocus || (focused && (!followView || (screenViewed && entered))))); }
 
 function updateGrab() {
 	var want = wantGrab();
@@ -602,7 +676,7 @@ function release() {
 	// Push now shows this device's bank: make it Settings, so Push can turn
 	// Takeover (encoder 8) back on.
 	heldSteps = []; pageHold = null;
-	bankSel.settings = 0;
+	if (!nativeBanks()) bankSel.settings = 0;
 	lastBankSig = "";
 	updateDisplay();
 	showStatus();
@@ -635,9 +709,11 @@ function handleInput(role, v) {
 	}
 	if (role === "undoBtn") { if (pressed) { if (shiftHeld) redo(); else undo(); } return; }
 	if (role === "display") { if (pressed) onDisplayButton(v[1]); return; }
+	if (role === "kickBtn") { if (pressed) onDisplayButton(0); return; }
+	if (role === "bassBtn") { if (pressed) onDisplayButton(1); return; }
 	if (role === "matrix") { onPad(v[1], v[2], pressed); return; }
 	if (role === "octaveUp") { if (pressed) { if (shiftHeld) togglePresetView(); else shiftOctave(1); } return; }
-	if (role === "octaveDown") { if (pressed) shiftOctave(-1); return; }
+	if (role === "octaveDown") { if (pressed) { if (shiftHeld) togglePerf(); else shiftOctave(-1); } return; }
 	if (role === "encoders") { onEncoder(v); return; }
 	if (role === "touches") { onTouch(v); return; }
 	if (role === "jog") { onJog(v); return; }
@@ -673,6 +749,7 @@ function selectBank(c, bi) {
 
 // Display buttons: 1 kick, 2 bass, 3–8 banks (see BANK_BUTTONS).
 function onDisplayButton(x) {
+	// x: 0 Kick, 1 Bass (Live 13: from buttons 2 / 3), 2–7 banks (Live 12 only)
 	if (muteHeld && (x === 0 || x === 1)) { maskLanes(x === 0 ? S.KICK : S.BASS); return; }
 	if (shiftHeld && (x === 0 || x === 1)) { toggleMask(x === 0 ? S.KICK : S.BASS); return; }
 	if (x === 0) { selKick = !selKick; if (!selKick && !selBass) selBass = true; } // one lane stays on
@@ -830,7 +907,47 @@ var encAcc = [0, 0, 0, 0, 0, 0, 0, 0];
 var encLogLeft = 6; // print the first few raw encoder messages (format check)
 
 function context() { return heldSteps.length || (pageHold && pageHold.shown) ? "step" : "settings"; }
-function currentBank() { var c = context(); return BANKS[c][bankSel[c]]; }
+function currentBank() {
+	var c = context();
+	if (c === "settings" && previewStep()) return BANKS.step[bankSel.step];
+	// Live 13: holding a step while Push is on a settings bank opens Step; on a
+	// step bank, that bank stays.
+	if (c === "step" && nativeBanks() && PUSH_BANKS[pushBank] && PUSH_BANKS[pushBank].c === "settings") return BANKS.step[0];
+	return BANKS[c][bankSel[c]];
+}
+// Live 13: Push's own bank list (lower display row, jog wheel turn) is the
+// bank picker. Fixed names, in this order; the device follows BankIndex.
+var PUSH_BANKS = [];
+// Sequence banks first; CC Map, Device and More (placeholder) last.
+var PUSH_BANK_ORDER = ["Settings", "Kick Euclid", "Bass Euclid", "Step", "Retrig", "Rt Chance", "Slide", "CC Locks", "CC Map", "Device", "More"];
+(function () {
+	for (var n = 0; n < PUSH_BANK_ORDER.length; n++)
+		for (var c in BANKS)
+			for (var k = 0; k < BANKS[c].length; k++)
+				if (BANKS[c][k].name === PUSH_BANK_ORDER[n]) PUSH_BANKS.push({ c: c, bi: k });
+	var total = BANKS.settings.length + BANKS.step.length;
+	if (PUSH_BANKS.length !== total) post("kbSequencer: PUSH_BANK_ORDER covers " + PUSH_BANKS.length + " of " + total + " banks\n");
+})();
+var pushBank = 0;     // Push's BankIndex (Live 13)
+var pushSigs = [];    // per Push bank: parameter names last sent
+function nativeBanks() { return followView; }
+// A step bank picked on Push with nothing held: its names show, turning does nothing.
+function previewStep() { return nativeBanks() && PUSH_BANKS[pushBank] && PUSH_BANKS[pushBank].c === "step"; }
+function bankNames(bank) {
+	var names = [];
+	for (var k = 0; k < 8; k++) names.push(itemShown(bank.items[k]) ? DISPLAY_PARAMS[bank.items[k]].longname : "-");
+	return names;
+}
+var lastOddBank = -1;
+function onPushBank(idx) {
+	if (nativeBanks() && idx >= PUSH_BANKS.length && idx !== lastOddBank) { lastOddBank = idx; verifyBanks(); }
+	if (idx < PUSH_BANKS.length) lastOddBank = -1;
+	if (!nativeBanks() || isNaN(idx) || idx < 0 || idx >= PUSH_BANKS.length || idx === pushBank) return;
+	pushBank = idx;
+	var pb = PUSH_BANKS[idx];
+	selectBank(pb.c, pb.bi);
+	updateDisplay();
+}
 function editLane() { return selKick ? S.KICK : S.BASS; }
 
 // Items hidden in the current state (Note and Slide need bass; a macro slot
@@ -910,36 +1027,87 @@ function setDisplayParam(key, v) {
 }
 
 // live.banks: make sure the device has exactly one bank, then keep it current.
+// One Push bank whose name never changes: renaming the shown bank sent Live
+// 13's Push to an empty bank index ("No parameters mapped"). The bank title
+// is drawn on our screen instead.
+var PUSH_BANK_NAME = "kbSequencer";
 function ensureBanks() {
 	var b = this.patcher ? this.patcher.getnamed("banks") : null;
 	if (b) b.message("getcount");
 }
+// Live 13: a second count a moment after setup (and whenever Push lands past
+// our banks) deletes extra banks, e.g. an older bank list a saved Set brings
+// back after setup (seen as a blank 12th bank).
+var banksVerify = 0;
+function verifyBanks() {
+	var b = this.patcher ? this.patcher.getnamed("banks") : null;
+	if (!b) return;
+	banksVerify = 1;
+	b.message("getcount");
+}
+var verifyTask = new Task(verifyBanks, this);
 function banks() {
 	var a = arrayfromargs(arguments);
 	if (a[0] !== "count") return;
 	var n = Number(a[1]) || 0, b = this.patcher.getnamed("banks");
-	for (var k = n - 1; k >= 1; k--) b.message("delete", k);
-	var bank = BANKS.settings[0];
-	var msg = [n > 0 ? "edit" : "new", 0, bank.name].concat(bank.items.map(function (k) { return k ? DISPLAY_PARAMS[k].longname : "-"; }));
-	b.message.apply(b, msg);
+	if (banksVerify) {
+		banksVerify = 0;
+		if (nativeBanks()) for (var x = n - 1; x >= PUSH_BANKS.length; x--) b.message("delete", x);
+		return;
+	}
+	if (nativeBanks()) {
+		// One Push bank per kbSeq bank, names fixed (renaming the shown bank
+		// sends Push to an empty bank).
+		for (var d = n - 1; d >= PUSH_BANKS.length; d--) b.message("delete", d);
+		pushSigs = [];
+		for (var m = 0; m < PUSH_BANKS.length; m++) {
+			var pb = PUSH_BANKS[m], bk = BANKS[pb.c][pb.bi], nm = bk.items.map(function (k) { return k ? DISPLAY_PARAMS[k].longname : "-"; });
+			b.message.apply(b, [m < n ? "edit" : "new", m, bk.name].concat(nm));
+		}
+		verifyTask.schedule(1000);
+	} else {
+		for (var k = n - 1; k >= 1; k--) b.message("delete", k);
+		var bank = BANKS.settings[0];
+		var items = bank.items.map(function (k) { return k ? DISPLAY_PARAMS[k].longname : "-"; });
+		b.message.apply(b, [n > 0 ? "edit" : "new", 0, PUSH_BANK_NAME].concat(items));
+	}
 	banksReady = true;
 	lastBankSig = "";
 	pvSent = {};
 	updateDisplay();
 }
 
+function bankTitle() {
+	var bank = currentBank();
+	var t = (perfMode ? "PERF " : "") + (model.activeSlot >= 0 ? "P" + (model.activeSlot + 1) + (model.isDirty() ? "* " : " ") : "") + bank.name;
+	if (bank.name === "CC Map") t = mapTitle || ("CC Map " + S.LANE_NAMES[editLane()] + ": turn to pick");
+	if (context() === "settings" && previewStep()) t += " (hold a step to edit)";
+	return t;
+}
 function updateDisplay() {
 	screenDirty();
 	if (!banksReady) return;
-	var bank = currentBank(), names = [];
-	for (var k = 0; k < 8; k++) names.push(itemShown(bank.items[k]) ? DISPLAY_PARAMS[bank.items[k]].longname : "-");
-	var bname = (perfMode ? "PERF " : "") + (model.activeSlot >= 0 ? "P" + (model.activeSlot + 1) + (model.isDirty() ? "* " : " ") : "") + bank.name;
-	if (bank.name === "CC Map") bname = mapTitle || ("CC Map " + S.LANE_NAMES[editLane()] + ": turn to pick");
-	var sig = bname + "|" + names.join("|");
+	var bank = currentBank(), names = bankNames(bank);
+	if (nativeBanks()) {
+		// The shown Push bank carries what the encoders do now (a held step's
+		// bank while holding, option a); every other bank its own parameters.
+		var bo = this.patcher ? this.patcher.getnamed("banks") : null;
+		if (!bo) return;
+		for (var m = 0; m < PUSH_BANKS.length; m++) {
+			var pb = PUSH_BANKS[m], own = BANKS[pb.c][pb.bi];
+			var want = m === pushBank ? names : bankNames(own), wsig = want.join("|");
+			if (pushSigs[m] === wsig) continue;
+			bo.message.apply(bo, ["edit", m, own.name].concat(want));
+			pushSigs[m] = wsig;
+		}
+		for (var q = 0; q < 8; q++) if (itemShown(bank.items[q])) setDisplayParam(bank.items[q], itemValue(bank.items[q]));
+		return;
+	}
+	var sig = names.join("|");
 	if (sig !== lastBankSig) {
 		var b = this.patcher ? this.patcher.getnamed("banks") : null;
 		if (!b) return; // device being deleted
-		b.message.apply(b, ["edit", 0, bname].concat(names));
+		b.message.apply(b, ["edit", 0, PUSH_BANK_NAME].concat(names));
 		lastBankSig = sig;
 	}
 	for (var j = 0; j < 8; j++) if (itemShown(bank.items[j])) setDisplayParam(bank.items[j], itemValue(bank.items[j]));
@@ -972,6 +1140,7 @@ function onEncoder(v) {
 			if (!pageHold.shown) pageShowTask.fire();
 		}
 	}
+	if (!locking && previewStep()) return; // step bank picked, nothing held
 	var key = currentBank().items[idx];
 	if (!itemShown(key)) return;
 	encAcc[idx] += d;
@@ -1548,12 +1717,19 @@ function renderNotes() {
 }
 
 function renderDisplayButtons() {
-	var d = controls.display;
-	if (!grabbed || !d) return;
+	if (!grabbed) return;
 	// A lane whose live mask is on shows the mask colour (bright when selected).
 	var mk = model.settings.maskKick, mb = model.settings.maskBass;
-	sendLed("display", [0, 0, mk ? (selKick ? COL.maskSel : COL.maskUnsel) : selKick ? COL.kick : COL.laneOff]);
-	sendLed("display", [1, 0, mb ? (selBass ? COL.maskSel : COL.maskUnsel) : selBass ? COL.bass : COL.laneOff]);
+	var kc = mk ? (selKick ? COL.maskSel : COL.maskUnsel) : selKick ? COL.kick : COL.laneOff;
+	var bc = mb ? (selBass ? COL.maskSel : COL.maskUnsel) : selBass ? COL.bass : COL.laneOff;
+	if (nativeBanks()) { // buttons 2 / 3; button 1 (Back) and 4–8 are Push's
+		if (controls.kickBtn) sendLed("kickBtn", [kc]);
+		if (controls.bassBtn) sendLed("bassBtn", [bc]);
+		return;
+	}
+	if (!controls.display) return;
+	sendLed("display", [0, 0, kc]);
+	sendLed("display", [1, 0, bc]);
 	var c = context();
 	for (var k = 0; k < BANK_BUTTONS.length; k++)
 		sendLed("display", [BANK_BUTTONS[k], 0, k >= BANKS[c].length ? COL.off : k === bankSel[c] ? COL.followOn : COL.followOff]);
@@ -1707,7 +1883,10 @@ function showStatus() {
 	if (!surface) { status("No Push found"); return; }
 	var parts = [grabbed ? "GRABBED" : "released"];
 	if (!enabled) parts.push("(takeover off: turn it on in the device or Push's Settings bank)");
+	else if (!deviceOn) parts.push("(device off)");
 	else if (followFocus && !focused) parts.push("(track not selected)");
+	else if (followFocus && followView && !screenViewed) parts.push("(Push isn't showing this device: turn the jog wheel to it, then press)");
+	else if (followFocus && followView && !entered) parts.push("(press the jog wheel to go into the device)");
 	if (perfMode) parts.push("PERF");
 	if (model.activeSlot >= 0) parts.push("preset " + (model.activeSlot + 1) + (model.isDirty() ? " (unsaved)" : ""));
 	if (pendingLoad) parts.push("loading " + (pendingLoad.slot + 1) + " at the bar");
@@ -1817,6 +1996,7 @@ function screenLog(m) { if (screenLogLeft > 0) { screenLogLeft--; post("kbSequen
 function setupScreen() {
 	if (viewObs) { viewObs.property = ""; viewObs = null; }
 	screenViewed = false;
+	followView = false;
 	if (!surface) return;
 	var me = new LiveAPI("this_device");
 	myDeviceId = me ? Number(me.id) : 0;
@@ -1827,15 +2007,20 @@ function setupScreen() {
 	if (vs) vs.message("id", Number(surface.id));
 	viewObs = new LiveAPI(onViewDevice, "id " + surface.id);
 	viewObs.property = "view_device";
+	followView = true;
 	screenLog("watching view_device on surface " + surface.id + ", this device " + myDeviceId);
 }
 
 function onViewDevice(args) {
 	var a = flatten(args);
 	if (a[0] !== "view_device") return;
-	var shown = Number(a[a.length - 1]) === myDeviceId && myDeviceId !== 0;
+	var dev = Number(a[a.length - 1]);
+	var shown = dev === myDeviceId && myDeviceId !== 0;
 	if (shown === screenViewed) return;
 	screenViewed = shown;
+	if (!shown) setEntered(false);
+	else defer(onViewState);
+	if (initialised) defer(updateGrab);
 	screenLog("viewed " + (shown ? 1 : 0));
 	if (shown) defer(function () { sendViewState(); pushScreen(); });
 }
@@ -1907,7 +2092,7 @@ function pushScreen() {
 	else if (mode === "retrig") info = screenRetrig(d, t);
 	else if (mode === "slide") info = screenSlide(d, t);
 	else if (mode === "cclocks") screenCC(d, fl, t);
-	d.message("setinfo", info);
+	d.message("setinfo", bankTitle() + "  ·  " + info); // the Push bank name stays fixed, so the title is shown here
 	d.message("bang");
 }
 

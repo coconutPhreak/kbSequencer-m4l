@@ -39,6 +39,16 @@ Push in Live's browser. Keep developing with the unfrozen pair; the frozen
 file is a snapshot, so rebuild after each change. Don't load a frozen copy
 and the installed unfrozen one in the same Set (same names).
 
+### Finding Push
+
+The devices take the control surface whose type is Push / Push2 / Push 3
+(any slot), else the first one with "push" in its type that isn't a hack.
+Other Remote Scripts with "push" in the name, such as push-hack's
+**PushHack**, are skipped (it used to win from an earlier slot: no takeover,
+Push showing the default banks). Every surface's type is printed to the Max
+Console. On Push 3 standalone, push-hack's display/MIDI hook can still block
+Push's input to Live while its filter is on.
+
 ## Step 1 — Push takeover test ✅
 
 Confirmed on Push 3: grab, release, pads, encoders, touches, display
@@ -200,6 +210,10 @@ The encoders stay grabbed and edit the sequence directly; the script sets
 the display parameters only so Push shows the values. Push must be showing
 kbSequencer (Device mode, device selected) to see the bank.
 
+**Live 13 works differently** (one Push bank per kbSeq bank, picked on
+Push's own lower row; see Device focus and banks on Live 13). The table
+below is Live 12.
+
 | Context | Display buttons 3–8 (the row under the knobs) | Encoders |
 |---|---|---|
 | Nothing held | 3 **Settings**, 4 **Kick Euclid**, 5 **Bass Euclid**, 6 **CC Map**, 7 **Device** (8 free) | Edit them (one Undo per turn) |
@@ -225,7 +239,7 @@ kbSequencer (Device mode, device selected) to see the bank.
   than one value per encoder message (works for step locks and settings;
   menus are unaffected). Short menus (up to 4 items, e.g. Layer) always move
   one item at a time.
-- **Jog wheel**: turn to step to the next / previous bank in the current context (one bank per click, no wrap-around); nudging it left / right does the same. Picking a bank while holding a step doesn't mute it on release.
+- **Jog wheel** (Live 12): turn to step to the next / previous bank in the current context (one bank per click, no wrap-around); nudging it left / right does the same. Picking a bank while holding a step doesn't mute it on release. On Live 13 the jog wheel stays Push's.
 - The last bank picked in each context is remembered. The selected bank's
   button is bright, the other available ones dim.
 - The first 6 encoder messages are printed to the Max Console
@@ -345,7 +359,7 @@ Loop pages live, one tap each, without touching the sequence.
 
 | Push | Does |
 |---|---|
-| **Shift + jog wheel press** | Performance mode on / off. Push's screen shows "PERF" before the bank name |
+| **Shift + Octave Down** (or **Shift + jog wheel press**, Live 12) | Performance mode on / off. The bank title shows "PERF" first |
 | Page pad (performance mode) | The **selected lanes** loop that page: all 32 steps, each lane's Length ignored |
 | Hold a page pad + press another | The selected lanes loop the range between them |
 
@@ -394,7 +408,7 @@ they arrive in order with it. kbLane does two things with each slot:
 - **Mapping in the device view:** click **map N**, then click any parameter
   in Live; **clear N** unmaps.
 - **Mapping on Push:** Settings context (nothing held), display button 6
-  **CC Map**. Encoder N steps slot N's target through every parameter of the
+  **CC Map** (Live 13: the CC Map bank in Push's bank list). Encoder N steps slot N's target through every parameter of the
   devices after kbLane on the first selected lane's track (Racks: their
   chains too); turning back to the start unmaps. The knob shows **Macro
   1–16** for a macro of a Rack on the track itself, **other** for any other
@@ -509,6 +523,68 @@ plain numbers on Push. On Live 12 and earlier the screen is skipped
 display`) and everything else works as before. Works on Push 3 standalone
 with the frozen copy.
 
+## Device focus and banks on Live 13 ✅ (v0.25)
+
+On Live 13 Push moves between a track's devices with the jog wheel, so
+kbSequencer only takes Push while you're **inside** it, the way Looplet
+does:
+
+| Push | Does |
+|---|---|
+| Turn the jog wheel to kbSequencer | Shows it (screen, Push's own device names on the display row); Push keeps every control |
+| **Press the jog wheel** | Go into kbSequencer: it takes the pads, encoders and buttons |
+| **Nudge left**, or display button 1 (Push's Back) | Step out: Push gets everything back |
+| Show another device, select another track, switch the device off | Out as well |
+
+- Push reports "inside" itself (`view_state` ButtonsVisible), so whatever
+  Push treats as going in or out is followed.
+- **The jog wheel always stays Push's** (taking even its turn stops Push's
+  nudges and press).
+- **Display buttons (row under the knobs):** 1 = Push's Back, **2 = Kick,
+  3 = Bass** (Shift / Mute combos as before), 4–8 stay Push's.
+- **Banks are Push's own:** one Push bank per kbSeq bank, in this order:
+  Settings, Kick Euclid, Bass Euclid, Step, Retrig, Rt Chance, Slide,
+  CC Locks, CC Map, Device, More. Pick one with **Push's lower display
+  row or a jog wheel turn**; the device follows Push's bank (BankIndex).
+- **Holding a step:** on a settings bank (Settings, Euclid, CC Map, Device)
+  the Step bank opens; on a step bank (Step, Retrig, Rt Chance, Slide,
+  CC Locks, More) that bank stays. The shown Push bank keeps its name on the
+  lower row; the bank title at the start of the screen's info line shows
+  what the encoders edit.
+- A step bank picked with nothing held shows its names; the encoders do
+  nothing until a step is held ("hold a step to edit").
+- **Performance mode:** Shift + Octave Down.
+- Push bank names never change (renaming the shown bank sends Push to an
+  empty bank, "No parameters mapped"); only their parameters do. The
+  device's **Group** box is Stored Only (saved, not automatable), otherwise
+  Live adds an extra Push bank for it. A second check a second after setup
+  deletes any extra banks (e.g. an older bank list from a saved Set).
+- Live 12 is unchanged: takeover follows the selected track, banks on
+  display buttons 3–8 and the jog wheel.
+
+## Next (probable): 8 tracks — not started
+
+Planned, not built yet:
+
+- **8 tracks**, each a **trig track** (like Kick) or a **note track** (like
+  Bass), each with its **own Euclid generator**.
+- The 8 display buttons under the knobs select tracks, including button 1
+  (now Push's Back, so nudge left would be the only way out of the device).
+- **Masks between any two tracks:** pick a source track and a destination
+  track (live mask and printed mask).
+- Work needed first: the lane type is fixed by position in the code today
+  (0 = kick, 1 = bass), the save format holds 2 lanes (needs v8 and loading
+  old Sets as tracks 1–2), and every edit re-encodes the pattern and all 16
+  presets for undo and saving (about 4× the data with 8 tracks), so undo /
+  saving gets reworked before the model grows.
+- Open questions: what a trig track sends (fixed note or per-step note),
+  type changes on tracks with data, defaults (channels, types), pad layout
+  (one focused track on the step pads), Shift / Mute + track button combos,
+  Live 12 support, masks (several sources, chains), bank layout (one Euclid
+  bank and a Track bank for the focused track), per-track Length and
+  performance mode, preset scope, standalone CPU, screen layout, kbLane's
+  Track 1–8 menu.
+
 ## Button combos
 
 Every Push gesture in one place. Keep this list up to date when a feature
@@ -558,11 +634,14 @@ adds or changes one. Details are in the sections above.
 
 | Combo | Does |
 |---|---|
-| Display button 1 / 2 | Select Kick / Bass (one stays on) |
-| Display buttons 3–8 | Pick the bank (Settings / Euclid / CC Map / Device banks, or the held step's banks) |
+| Display button 1 / 2 (Live 13: 2 / 3) | Select Kick / Bass (one stays on) |
+| Display buttons 3–8 (Live 12) | Pick the bank (Settings / Euclid / CC Map / Device banks, or the held step's banks) |
+| Push's lower display row / jog wheel turn (Live 13) | Pick the bank (Push's own bank list) |
+| **Jog wheel press** / **nudge left** (Live 13) | Go into kbSequencer (takeover) / step out |
+| Display button 1 (Live 13) | Push's Back: step out |
 | CC Map bank: turn encoder N | Pick slot N's mapped parameter (first selected lane) |
-| Jog wheel turn / nudge | Next / previous bank |
-| **Shift + jog wheel press** | Performance mode on / off |
+| Jog wheel turn / nudge (Live 12) | Next / previous bank |
+| **Shift + Octave Down** (Live 12 also: **Shift + jog wheel press**) | Performance mode on / off |
 | Shift + lane button | Live negative mask on / off for that lane |
 | Mute + lane button | Print that lane's mask into the other lane as mutes |
 | **Shift + Duplicate** | Print the Euclid hits onto the manual steps |
