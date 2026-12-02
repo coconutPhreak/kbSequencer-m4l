@@ -15,9 +15,10 @@
 
 autowatch = 1;
 inlets = 1;
-outlets = 5; // 0: status text, 1: last event text, 2: storage list -> [pattr],
+outlets = 6; // 0: status text, 1: last event text, 2: storage list -> [pattr],
              // 3: event slots -> [coll] read by the patch's transport clock,
-             // 4: audition note "lane pitch vel durMs ch" -> the lane chains
+             // 4: audition note "lane pitch vel durMs ch" -> the lane chains,
+             // 5: lane lead entries "slot S P events" -> [coll] (lane lead)
 
 // S (the sequence model, src/seq_model.js) is bundled in above this line by tools/build.py.
 var model = new S.Model();
@@ -264,6 +265,13 @@ var playStartAbs = 0;     // abs step playback started from (bursts don't reach 
 var tempo = 120;
 var randSeed = Math.floor(Math.random() * 100000);
 var transportApi = null, tempoApi = null, songTimeApi = null;
+// Lane lead: MIDI sent to a kbLane on another track lands on that track's
+// audio-buffer edges (up to a buffer late). So each lane's notes go out
+// LEAD_MS early and kbLane holds them LEAD_MS in a [pipe] on its own track,
+// which lands them on the exact sample. LEAD_MS must be longer than Live's
+// buffer (25 ms: up to 1024 samples at 44.1 kHz) and match kbLane's hold.
+var LEAD_MS = 25;
+var loopApis = [], songLoop = { on: false, start: 0, length: 0 };
 var refillTask = new Task(refillWindow, this);
 
 function stepMs() { return 60000 / tempo / 4; }
@@ -276,6 +284,15 @@ function setupTransport() {
 	tempoApi.property = "tempo";
 	songTimeApi = new LiveAPI(onSongTime, "live_set");
 	songTimeApi.property = "current_song_time";
+	// Live's loop: the step after the loop end is the loop start (the lane
+	// lead sends the NEXT step's notes ahead of time).
+	loopApis = [];
+	["loop", "loop_start", "loop_length"].forEach(function (prop) {
+		var a = new LiveAPI(onSongLoop, "live_set");
+		a.property = prop;
+		loopApis.push(a);
+	});
+	readSongLoop();
 	tempo = Number(tempoApi.get("tempo")) || 120;
 	playing = Number(transportApi.get("is_playing")) === 1;
 	if (!playing) syncToSongTime(Number(songTimeApi.get("current_song_time")));
@@ -287,6 +304,8 @@ function teardownTransport() {
 	if (tempoApi) tempoApi.property = "";
 	if (songTimeApi) songTimeApi.property = "";
 	transportApi = tempoApi = songTimeApi = null;
+	for (var la = 0; la < loopApis.length; la++) loopApis[la].property = "";
+	loopApis = [];
 	refillTask.cancel();
 }
 
@@ -342,7 +361,7 @@ function tick(absStep) {
 	if (model.perf && !perfMode && model.perfPrune(absStep)) model.setPerf(false); // exit fully done
 	else if (model.perf) model.perfPrune(absStep);
 	if (!playing) playing = true; // tick can arrive before the is_playing notification
-	if (jumped) refillWindow(); else fillSlot(absStep + LOOKAHEAD);
+	if (jumped) refillWindow(); else { fillSlot(absStep + LOOKAHEAD); fillLane(absStep + LOOKAHEAD); }
 	var old = playSteps, oldPage = playPage();
 	playSteps = [model.seqIndexFor(absStep, S.KICK), model.seqIndexFor(absStep, S.BASS)];
 	if (old[0] !== playSteps[0] || old[1] !== playSteps[1]) screenDirty();
@@ -357,7 +376,44 @@ function tick(absStep) {
 function refillSoon() { refillTask.schedule(0); }
 
 function refillWindow() {
-	for (var k = 1; k <= LOOKAHEAD; k++) if (lastAbs + k >= refillFloor) fillSlot(lastAbs + k);
+	for (var k = 1; k <= LOOKAHEAD; k++) if (lastAbs + k >= refillFloor) { fillSlot(lastAbs + k); fillLane(lastAbs + k); }
+}
+
+function readSongLoop() {
+	if (!transportApi) return;
+	songLoop.on = Number(transportApi.get("loop")) === 1;
+	songLoop.start = Number(transportApi.get("loop_start")) || 0;
+	songLoop.length = Number(transportApi.get("loop_length")) || 0;
+}
+function onSongLoop(args) {
+	var a = flatten(args);
+	if (a[0] !== "loop" && a[0] !== "loop_start" && a[0] !== "loop_length") return;
+	readSongLoop();
+	refillSoon();
+}
+// The abs step Live plays after step S: S + 1, or the loop start when S is
+// the last step of Live's loop.
+function nextStep(S) {
+	if (songLoop.on && songLoop.length > 0) {
+		var end = Math.round((songLoop.start + songLoop.length) * 4);
+		if (S + 1 === end) return Math.round(songLoop.start * 4);
+	}
+	return S + 1;
+}
+// Lane lead entry for tick S: "slot S P events…" with P = nextStep(S) and
+// P's events, each sent at (one step - LEAD_MS + its offset) after tick S,
+// so it reaches kbLane LEAD_MS before it should sound. The patch only uses
+// an entry whose S matches the tick (else the step plays "now", unheld).
+function fillLane(S) {
+	var slot = ((S % SLOTS) + SLOTS) % SLOTS, P = nextStep(S), sm = stepMs();
+	var ev = model.eventsAt(P, sm, randSeed, playStartAbs);
+	var msg = [slot, S, P];
+	if (!ev.length) msg.push(-1);
+	for (var i = 0; i < ev.length; i++) {
+		var e = ev[i];
+		msg.push(Math.max(0, Math.round((e.offMs + sm - LEAD_MS) * 100) / 100), e.lane, e.pitch, e.velocity, e.durMs, e.channel);
+	}
+	outlet(5, msg);
 }
 
 function fillSlot(absStep) {

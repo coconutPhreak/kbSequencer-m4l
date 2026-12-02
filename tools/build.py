@@ -16,6 +16,7 @@ Edit src/ and this file, never the generated files in device/.
 import argparse
 import datetime
 import json
+import re
 import shutil
 import struct
 from pathlib import Path
@@ -29,7 +30,7 @@ AMXD_MIDI = int.from_bytes(b"mmmm", "big")  # 1835887981
 
 # Shown on every device and printed to the Max Console at load, so it's easy
 # to tell which build is running. VERSION: bump the minor per spec build step.
-VERSION = "0.25.0"
+VERSION = "0.26.0"
 BUILD = datetime.datetime.now().strftime("%m%d.%H%M")  # build time, MMDD.HHMM
 STAMP = f"v{VERSION} · {BUILD}"
 
@@ -394,7 +395,7 @@ t.write("kbTakeover")
 bundle("kbSequencer.js", "main.js", modules=[("S", "seq_model.js")])
 bundle("kbSequencerDraw.js", "display.js")
 s = Patch("kbSequencer", size=(640, 169))
-common(s, "js kbSequencer.js", 5, wire_init=False, toggles=False)
+common(s, "js kbSequencer.js", 6, wire_init=False, toggles=False)
 s.blob_pattr("pattr", "kbData", [200, 400, 100, 22])
 # On device init: first bang pattr so the stored sequence reaches the script
 # (right outlet fires first), then init the script.
@@ -417,7 +418,7 @@ s.obj("clk_tr", "transport", [30, 550, 70, 22], 2, 9)
 s.obj("clk_sel", "sel 1", [30, 580, 40, 22], 2, 2, ["bang", ""])
 s.obj("clk_f", "f", [30, 610, 30, 22], 2, 1, ["float"])
 s.obj("clk_step", "expr int(($f1 + 60.) / 120.)", [30, 640, 160, 22], 1, 1)
-s.obj("clk_t", "t i i", [30, 670, 40, 22], 1, 2, ["int", "int"])
+s.obj("clk_t", "t i i i i", [30, 670, 70, 22], 1, 4, ["int", "int", "int", "int"])
 s.wire("clk_metro", 0, "clk_tr", 0)
 s.wire("clk_tr", 7, "clk_f", 1)    # raw ticks (fires before state: right to left)
 s.wire("clk_tr", 6, "clk_sel", 0)  # transport state; 1 = running
@@ -460,18 +461,16 @@ s.wire("ev_off", 0, "ev_pipe", 5)
 s.wire("ev_rest", 1, "ev_pipe", 0)
 for k in range(5):
     s.wire("ev_pipe", k, "ev_pack", k)
-s.obj("ev_route", "route 0 1 2 3 4", [120, 790, 90, 22], 1, 6)
-s.wire("clk_t", 1, "clk_mod", 0)
+s.wire("clk_t", 2, "clk_mod", 0)
 s.wire("clk_mod", 0, "ev_coll", 0)
 s.wire("js", 3, "ev_coll", 0)
 s.wire("ev_coll", 0, "ev_iter", 0)
 s.wire("ev_iter", 0, "ev_t", 0)
-s.wire("ev_pack", 0, "ev_route", 0)
 # Transport stop drops hits still waiting in the pipe.
 s.message("ev_clear", "clear", [260, 805, 40, 22])
 s.wire("clk_edge", 1, "ev_clear", 0)
 s.wire("ev_clear", 0, "ev_pipe", 0)
-s.wire("js", 4, "ev_iter", 0)  # audition notes join the same lane chains
+s.wire("js", 4, "ev_iter", 0)  # audition notes: this track (and the lanes, below)
 s.obj("clk_defer", "deferlow", [30, 700, 60, 22], 1, 1)
 s.obj("clk_pre", "prepend tick", [30, 730, 75, 22], 1, 1)
 s.wire("clk_t", 0, "clk_defer", 0)
@@ -491,84 +490,178 @@ s.wire("dbg_plus", 0, "dbg_out", 0)
 # ---- lane outputs to other tracks ----
 # Live drops the MIDI channel when one track's MIDI is routed into another
 # (confirmed on hardware: all arrives as ch 1), so lanes can't be split by
-# channel there. Every MIDI byte of each lane also goes to ONE fixed
-# [send kbLanes] as "byte group lane"; each kbLane device on a receiving
-# track passes the bytes whose group+lane match its settings. Fixed names on
-# purpose: renaming send/receive at runtime proved fragile.
-# Channels are still kept on this track's own output.
+# channel there. Every MIDI byte of each lane goes to a kbLane on the lane's
+# track as "byte group lane" (send / receive). Channels are still kept on
+# this track's own output.
 # Stored Only: a visible parameter outside every bank makes Live add a Push
 # bank for it (Live 13 lists every bank on Push).
 s.int_param("group", "Group", [600, 820, 44, 15], [58, 76, 40, 15], 1, 16, 1, stored_only=True)
 s.comment("c_group", "Group", [650, 820, 40, 20], [10, 74, 46, 18])
 s.wire("t_init", 0, "group", 0)  # make Group report its value at device init
-s.obj("lane_send", "send kbLanes", [600, 960, 80, 22], 1, 0)
-for lane in (0, 1):
-    # left (byte) is hot; group and lane ride along
-    s.obj(f"lane_pack{lane}", f"pack 0 1 {lane}", [600 + lane * 120, 920, 90, 22], 3, 1)
-    s.wire("group", 0, f"lane_pack{lane}", 1)
-    s.wire(f"lane_pack{lane}", 0, "lane_send", 0)
 
-# one chain per lane: "pitch vel durMs channel"; unpack fires right to left,
-# so the channel is set before the note goes out.
-for lane, x in ((0, 120), (1, 300)):
-    u, mk, pk, mf = (f"{n}{lane}" for n in ("ev_unpack", "ev_mk", "ev_pack", "ev_mf"))
-    s.obj(u, "unpack 0 0 0 0", [x, 830, 90, 22], 1, 4, ["int"] * 4)
-    s.obj(mk, "makenote 100 100", [x, 860, 100, 22], 3, 2, ["float", "float"])
-    s.obj(pk, "pack 0 0", [x, 890, 55, 22], 2, 1)
-    s.obj(mf, "midiformat", [x, 920, 110, 22], 7, 2, ["int", ""])
-    s.wire("ev_route", lane, u, 0)
-    s.wire(u, 0, mk, 0)
-    s.wire(u, 1, mk, 1)
-    s.wire(u, 2, mk, 2)
-    s.wire(u, 3, mf, 6)
-    s.wire(mk, 0, pk, 0)
-    s.wire(mk, 1, pk, 1)
-    s.wire(pk, 0, mf, 0)
-    s.wire(mf, 0, "midiout", 0)
-    s.wire(mf, 0, f"lane_pack{lane}", 0)
-    s.wire(mf, 0, "dbg_split", 0)
+# Lane lead: MIDI played by a device on ANOTHER track lands on that
+# track's audio-buffer edges (up to a buffer late, confirmed). So lane notes
+# go out LEAD_MS early on [send kbLanesLead] and kbLane holds them LEAD_MS in a
+# [pipe] on its own track (exact, confirmed). A step that wasn't sent early
+# (first step after Play, a jump) goes out at once on [send kbLanesNow]
+# (kbLane plays it unheld). Must match LEAD_MS in src/main.js.
+LEAD_MS = 25
 
-# Bass pitch bend: event "2 value 0 0 channel" -> raw bytes E0+ch, LSB, MSB,
-# to the track output and the bass kbLane (same path as the bass notes).
-s.obj("pb_unpack", "unpack 0 0 0 0", [480, 830, 90, 22], 1, 4, ["int"] * 4)
-s.obj("pb_pack", "pack 0 1", [480, 860, 55, 22], 2, 1)
-s.obj("pb_t", "t l l l", [480, 890, 50, 22], 1, 3, ["", "", ""])
-s.obj("pb_st", "expr 223 + $i2", [480, 920, 90, 22], 2, 1)
-s.obj("pb_lsb", "expr $i1 & 127", [580, 920, 90, 22], 2, 1)
-s.obj("pb_msb", "expr ($i1 >> 7) & 127", [680, 920, 120, 22], 2, 1)
-s.obj("pb_bytes", "pack 0 0 0", [480, 950, 70, 22], 3, 1)
-s.obj("pb_iter", "iter", [480, 980, 35, 22], 1, 1)
-s.wire("ev_route", 2, "pb_unpack", 0)
-s.wire("pb_unpack", 3, "pb_pack", 1)
-s.wire("pb_unpack", 0, "pb_pack", 0)
-s.wire("pb_pack", 0, "pb_t", 0)
-s.wire("pb_t", 2, "pb_msb", 0)
-s.wire("pb_t", 1, "pb_lsb", 0)
-s.wire("pb_t", 0, "pb_st", 0)
-s.wire("pb_msb", 0, "pb_bytes", 2)
-s.wire("pb_lsb", 0, "pb_bytes", 1)
-s.wire("pb_st", 0, "pb_bytes", 0)
-s.wire("pb_bytes", 0, "pb_iter", 0)
-s.wire("pb_iter", 0, "midiout", 0)
-s.wire("pb_iter", 0, "lane_pack1", 0)
 
-# Macro locks: event "3|4 slot offset 0 channel" (kick / bass) -> "m slot
-# offset group lane" on [send kbLanes], just before the note (same pipe tick,
-# same send, so it arrives first). Slot 0 = every offset back to 0. kbLane
-# applies it with live.modulate~ (patch objects only: high priority).
-for lane in (0, 1):
-    p, x = f"mac{lane}_", 820 + lane * 200
-    # "slot value 0 channel" -> "m slot value group lane channel"
-    s.obj(p + "slice", "unpack 0 0 0 0", [x, 830, 90, 22], 1, 4, ["int"] * 4)
-    s.obj(p + "pack", f"pack 0 0 1 {lane} 1", [x, 860, 100, 22], 5, 1)
-    s.obj(p + "pre", "prepend m", [x, 890, 70, 22], 1, 1)
-    s.wire("ev_route", 3 + lane, p + "slice", 0)
-    s.wire("group", 0, p + "pack", 2)
-    s.wire(p + "slice", 3, p + "pack", 4)  # unpack fires right to left: channel first
-    s.wire(p + "slice", 1, p + "pack", 1)
-    s.wire(p + "slice", 0, p + "pack", 0)
-    s.wire(p + "pack", 0, p + "pre", 0)
-    s.wire(p + "pre", 0, "lane_send", 0)
+def out_chain(px, x0, y0, route_src, to_track, send_id):
+    """route 0 1 2 3 4 -> lane notes (makenote + midiformat), bass bend bytes,
+    macro messages. to_track: also to this track's midiout; send_id: the
+    [send] for the lanes (None = no lanes)."""
+    r = px + "route"
+    s.obj(r, "route 0 1 2 3 4", [x0, y0, 90, 22], 1, 6)
+    s.wire(route_src[0], route_src[1], r, 0)
+    packs = []
+    if send_id:
+        for lane in (0, 1):
+            lp = f"{px}lp{lane}"
+            s.obj(lp, f"pack 0 1 {lane}", [x0 + 480 + lane * 120, y0 + 90, 90, 22], 3, 1)
+            s.wire("group", 0, lp, 1)
+            s.wire(lp, 0, send_id, 0)
+            packs.append(lp)
+    for lane in (0, 1):
+        x = x0 + lane * 180
+        u, mk, pk, mf = (f"{px}{n}{lane}" for n in ("unpack", "mk", "pk", "mf"))
+        s.obj(u, "unpack 0 0 0 0", [x, y0 + 30, 90, 22], 1, 4, ["int"] * 4)
+        s.obj(mk, "makenote 100 100", [x, y0 + 60, 100, 22], 3, 2, ["float", "float"])
+        s.obj(pk, "pack 0 0", [x, y0 + 90, 55, 22], 2, 1)
+        s.obj(mf, "midiformat", [x, y0 + 120, 110, 22], 7, 2, ["int", ""])
+        s.wire(r, lane, u, 0)
+        s.wire(u, 0, mk, 0)
+        s.wire(u, 1, mk, 1)
+        s.wire(u, 2, mk, 2)
+        s.wire(u, 3, mf, 6)  # unpack fires right to left: channel first
+        s.wire(mk, 0, pk, 0)
+        s.wire(mk, 1, pk, 1)
+        s.wire(pk, 0, mf, 0)
+        if to_track:
+            s.wire(mf, 0, "midiout", 0)
+            s.wire(mf, 0, "dbg_split", 0)
+        if send_id:
+            s.wire(mf, 0, packs[lane], 0)
+    # Bass pitch bend: event "2 value 0 0 channel" -> raw bytes E0+ch, LSB, MSB.
+    b = px + "pb_"
+    xb = x0 + 360
+    s.obj(b + "unpack", "unpack 0 0 0 0", [xb, y0 + 30, 90, 22], 1, 4, ["int"] * 4)
+    s.obj(b + "pack", "pack 0 1", [xb, y0 + 60, 55, 22], 2, 1)
+    s.obj(b + "t", "t l l l", [xb, y0 + 90, 50, 22], 1, 3, ["", "", ""])
+    s.obj(b + "st", "expr 223 + $i2", [xb, y0 + 120, 90, 22], 2, 1)
+    s.obj(b + "lsb", "expr $i1 & 127", [xb + 100, y0 + 120, 90, 22], 2, 1)
+    s.obj(b + "msb", "expr ($i1 >> 7) & 127", [xb + 200, y0 + 120, 120, 22], 2, 1)
+    s.obj(b + "bytes", "pack 0 0 0", [xb, y0 + 150, 70, 22], 3, 1)
+    s.obj(b + "iter", "iter", [xb, y0 + 180, 35, 22], 1, 1)
+    s.wire(r, 2, b + "unpack", 0)
+    s.wire(b + "unpack", 3, b + "pack", 1)
+    s.wire(b + "unpack", 0, b + "pack", 0)
+    s.wire(b + "pack", 0, b + "t", 0)
+    s.wire(b + "t", 2, b + "msb", 0)
+    s.wire(b + "t", 1, b + "lsb", 0)
+    s.wire(b + "t", 0, b + "st", 0)
+    s.wire(b + "msb", 0, b + "bytes", 2)
+    s.wire(b + "lsb", 0, b + "bytes", 1)
+    s.wire(b + "st", 0, b + "bytes", 0)
+    s.wire(b + "bytes", 0, b + "iter", 0)
+    if to_track:
+        s.wire(b + "iter", 0, "midiout", 0)
+    if send_id:
+        s.wire(b + "iter", 0, packs[1], 0)
+        # Macro locks: event "3|4 slot value 0 channel" -> "m slot value group
+        # lane channel", just before the note (kbLane: live.modulate~).
+        for lane in (0, 1):
+            m, x = f"{px}mac{lane}_", x0 + 700 + lane * 200
+            s.obj(m + "slice", "unpack 0 0 0 0", [x, y0 + 30, 90, 22], 1, 4, ["int"] * 4)
+            s.obj(m + "pack", f"pack 0 0 1 {lane} 1", [x, y0 + 60, 100, 22], 5, 1)
+            s.obj(m + "pre", "prepend m", [x, y0 + 90, 70, 22], 1, 1)
+            s.wire(r, 3 + lane, m + "slice", 0)
+            s.wire("group", 0, m + "pack", 2)
+            s.wire(m + "slice", 3, m + "pack", 4)
+            s.wire(m + "slice", 1, m + "pack", 1)
+            s.wire(m + "slice", 0, m + "pack", 0)
+            s.wire(m + "pack", 0, m + "pre", 0)
+            s.wire(m + "pre", 0, send_id, 0)
+
+
+# This track's own output: on time already (no lanes here).
+out_chain("own_", 120, 830, ("ev_pack", 0), True, None)
+
+# "Now" chain: the current step's events go to the lanes unheld, only when
+# the step wasn't sent early (gate open; set at each tick, see now_cmp).
+s.obj("now_send", "send kbLanesNow", [120, 1300, 110, 22], 1, 0)
+s.obj("now_gate", "gate 1 0", [120, 1100, 50, 22], 2, 1)
+s.wire("ev_pack", 0, "now_gate", 1)
+out_chain("now_", 120, 1130, ("now_gate", 0), False, "now_send")
+# Audition notes reach the lanes at once (no gate, offset dropped).
+s.obj("aud_iter", "zl iter 6 @zlmaxsize 4096", [700, 1100, 120, 22], 2, 2)
+s.obj("aud_rest", "zl slice 1", [700, 1120, 60, 22], 2, 2)
+s.wire("js", 4, "aud_iter", 0)
+s.wire("aud_iter", 0, "aud_rest", 0)
+s.wire("aud_rest", 1, "now_route", 0)
+
+# Lead chain: at tick S, entry "S P events" = the NEXT step P's events, each
+# held (one step - LEAD_MS + offset), so it reaches kbLane LEAD_MS early.
+# Used only if its S is this tick (else stale: gate shut, and step P then
+# plays "now"). P is remembered: the next tick plays "now" unless it is P.
+s.obj("lead_send", "send kbLanesLead", [120, 1700, 90, 22], 1, 0)
+s.obj("lead_mod", f"% {SLOTS}", [900, 700, 40, 22], 2, 1, ["int"])
+s.obj("lead_coll", "coll", [900, 730, 50, 22], 1, 4, ["", "", "", "bang"])
+s.obj("lead_tl", "t l l", [900, 760, 40, 22], 1, 2, ["", ""])
+s.obj("lead_hd", "zl slice 2 @zlmaxsize 4096", [980, 790, 140, 22], 2, 2)
+s.obj("lead_unp", "unpack 0 0", [980, 820, 70, 22], 1, 2, ["int", "int"])
+s.obj("lead_pi", "i", [1060, 880, 30, 22], 2, 1, ["int"])
+s.obj("lead_eq", "== -1", [980, 850, 50, 22], 2, 1, ["int"])
+s.obj("lead_vt", "t i i", [980, 880, 40, 22], 1, 2, ["int", "int"])
+s.obj("lead_sel", "sel 1 0", [980, 910, 50, 22], 3, 3, ["bang", "bang", ""])
+s.message("lead_none", "-1", [1040, 940, 30, 22])
+s.obj("lead_tail", "zl slice 2 @zlmaxsize 4096", [900, 790, 140, 22], 2, 2)
+s.obj("lead_gate", "gate 1 0", [900, 970, 50, 22], 2, 1)
+s.obj("lead_iter", "zl iter 6 @zlmaxsize 4096", [900, 1000, 120, 22], 2, 2)
+s.obj("lead_t", "t l l", [900, 1030, 40, 22], 1, 2, ["", ""])
+s.obj("lead_off", "zl nth 1", [980, 1030, 55, 22], 2, 2)
+s.obj("lead_rest", "zl slice 1", [900, 1050, 60, 22], 2, 2)
+s.obj("lead_pipe", "pipe 0 0 0 0 0 0", [900, 1070, 120, 22], 6, 5, ["int"] * 5)
+s.obj("lead_pack", "pack 0 0 0 0 0", [900, 1090, 110, 22], 5, 1)
+s.wire("clk_t", 1, "lead_mod", 0)
+s.wire("lead_mod", 0, "lead_coll", 0)
+s.wire("js", 5, "lead_coll", 0)
+s.wire("lead_coll", 0, "lead_tl", 0)
+s.wire("lead_tl", 1, "lead_hd", 0)       # header first: sets the gate
+s.wire("lead_hd", 0, "lead_unp", 0)
+s.wire("lead_unp", 1, "lead_pi", 1)      # P (cold)
+s.wire("lead_unp", 0, "lead_eq", 0)      # S == this tick?
+s.wire("lead_eq", 0, "lead_vt", 0)
+s.wire("lead_vt", 1, "lead_gate", 0)
+s.wire("lead_vt", 0, "lead_sel", 0)
+s.wire("lead_sel", 0, "lead_pi", 0)      # valid: remember P
+s.wire("lead_sel", 1, "lead_none", 0)    # stale: nothing predicted
+s.wire("lead_tl", 0, "lead_tail", 0)     # then the events
+s.wire("lead_tail", 1, "lead_gate", 1)
+s.wire("lead_gate", 0, "lead_iter", 0)
+s.wire("lead_iter", 0, "lead_t", 0)
+s.wire("lead_t", 0, "lead_rest", 0)
+s.wire("lead_t", 1, "lead_off", 0)
+s.wire("lead_off", 0, "lead_pipe", 5)
+s.wire("lead_rest", 1, "lead_pipe", 0)
+for k in range(5):
+    s.wire("lead_pipe", k, "lead_pack", k)
+out_chain("lead_", 120, 1530, ("lead_pack", 0), False, "lead_send")
+# At each tick (first): play "now" unless this step was sent early.
+s.obj("tick_t", "t i i", [30, 1000, 40, 22], 1, 2, ["int", "int"])
+s.obj("now_cmp", "!= -1", [30, 1030, 50, 22], 2, 1, ["int"])
+s.wire("clk_t", 3, "tick_t", 0)
+s.wire("tick_t", 1, "lead_eq", 1)        # this tick, for the entry check
+s.wire("tick_t", 0, "now_cmp", 0)
+s.wire("now_cmp", 0, "now_gate", 0)
+s.wire("lead_pi", 0, "now_cmp", 1)
+s.wire("lead_none", 0, "now_cmp", 1)
+# Transport stop: nothing predicted; drop lead hits still waiting.
+s.message("lead_stop", "-1", [300, 1000, 30, 22])
+s.wire("clk_edge", 1, "lead_stop", 0)
+s.wire("lead_stop", 0, "now_cmp", 1)
+s.wire("ev_clear", 0, "lead_pipe", 0)
 
 # kbLane reports its Rack's macros on [send kbLaneInfo]; the script asks for
 # reports with "refresh" on [send kbLaneCmd] (non-time-critical).
@@ -634,14 +727,26 @@ f.box("lane", "live.menu", [220, 60, 60, 15], [50, 44, 54, 15], numinlets=1, num
 f.params["lane"] = ["Lane", "Lane", 0]
 f.wire("thisdevice", 0, "group", 0)  # report values at init, not only on change
 f.wire("thisdevice", 0, "lane", 0)
-f.obj("recv", "receive kbLanes", [30, 100, 95, 22], 1, 1)
+f.obj("recv", "receive kbLanesLead", [30, 100, 95, 22], 1, 1)
 f.obj("recv_m", "route m", [30, 120, 55, 22], 2, 2)
 f.obj("t", "t l l", [30, 140, 40, 22], 1, 2, ["", ""])
 f.obj("match", "expr ($i2 == $i4) && ($i3 == $i5)", [120, 180, 200, 22], 5, 1)
 f.obj("first", "zl slice 1", [30, 220, 65, 22], 2, 2)
 f.obj("gate", "gate 1 0", [30, 280, 50, 22], 2, 1)
 f.wire("recv", 0, "recv_m", 0)
-f.wire("recv_m", 1, "t", 0)
+# Lane lead: [receive kbLanesLead] carries lane MIDI sent LEAD_MS early:
+# hold it LEAD_MS here (a pipe on this track lands it on the exact sample).
+# [receive kbLanesNow] = steps that couldn't be sent early: play at once.
+f.obj("lead_b", f"pipe 0 0 0 {LEAD_MS}", [130, 110, 110, 22], 4, 3, ["", "", ""])
+f.obj("lead_bp", "pack 0 0 0", [130, 130, 70, 22], 3, 1)
+for k in range(3):
+    f.wire("lead_b", k, "lead_bp", k)
+f.wire("recv_m", 1, "lead_b", 0)
+f.wire("lead_bp", 0, "t", 0)
+f.obj("now_recv", "receive kbLanesNow", [250, 70, 130, 22], 1, 1)
+f.obj("now_m", "route m", [250, 95, 55, 22], 2, 2)
+f.wire("now_recv", 0, "now_m", 0)
+f.wire("now_m", 1, "t", 0)
 f.wire("t", 1, "match", 0)
 f.wire("group", 0, "match", 3)
 f.wire("lane", 0, "match", 4)
@@ -678,7 +783,13 @@ f.obj("m_t", "t l l", [500, 140, 40, 22], 1, 2, ["", ""])
 f.obj("m_match", "expr ($i3 == $i6) && ($i4 == $i7)", [580, 180, 200, 22], 7, 1)
 f.obj("m_gate", "gate 1 0", [500, 260, 50, 22], 2, 1)
 f.obj("m_route", "route 1 2 3 4 5 6 7 8", [500, 300, 160, 22], 1, 9)
-f.wire("recv_m", 0, "m_t", 0)
+f.obj("lead_m", f"pipe 0 0 0 0 0 {LEAD_MS}", [500, 110, 140, 22], 6, 5, ["", "", "", "", ""])
+f.obj("lead_mp", "pack 0 0 0 0 0", [500, 125, 100, 22], 5, 1)
+for k in range(5):
+    f.wire("lead_m", k, "lead_mp", k)
+f.wire("recv_m", 0, "lead_m", 0)
+f.wire("lead_mp", 0, "m_t", 0)
+f.wire("now_m", 0, "m_t", 0)
 f.wire("m_t", 1, "m_match", 0)
 f.wire("group", 0, "m_match", 5)
 f.wire("lane", 0, "m_match", 6)
@@ -784,6 +895,27 @@ f.write("kbLane")
 
 for dev in (t, s, f):
     dev.write_frozen()
+
+# A [js] object's outlets come from its script's "outlets = N", not from the
+# box: a patch cord past N is deleted when the device loads (that silently
+# broke the lane lead once). Check every generated patch against its scripts.
+def check_js_outlets(name):
+    d = json.load(open(OUT / f"{name}.maxpat"))
+    boxes = {b["box"]["id"]: b["box"] for b in d["patcher"]["boxes"]}
+    for bid, bx in boxes.items():
+        text = bx.get("text") or ""
+        if not text.startswith("js "):
+            continue
+        src = (OUT / text.split()[1]).read_text()
+        m = re.search(r"^outlets\s*=\s*(\d+)", src, re.M)
+        n = int(m.group(1)) if m else 1
+        used = [l["patchline"]["source"][1] for l in d["patcher"]["lines"] if l["patchline"]["source"][0] == bid]
+        assert bx["numoutlets"] == n and all(o < n for o in used), \
+            f"{name}: [{text}] declares {n} outlets, box has {bx['numoutlets']}, cords use {max(used, default=-1)}"
+
+
+for dev_name in ("kbTakeover", "kbSequencer", "kbLane"):
+    check_js_outlets(dev_name)
 
 if args.install:
     dest = Path(args.install).expanduser()

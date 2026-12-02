@@ -11,7 +11,7 @@ Spec: [Push Kick + Bass Sequencer (M4L) — Spec v1](https://claude.ai/artifact/
 | `src/display.js` | Push 3 screen drawing (Live 13), bundled as `kbSequencerDraw.js` |
 | `src/kbTakeover.js` | Step 1 takeover test logic (kept as a reference) |
 | `device/` | **Generated** — `kbSequencer.amxd` + one bundled `kbSequencer.js` and its screen script `kbSequencerDraw.js` (and the takeover test). Don't edit. |
-| `device/kbLane.amxd` + `kbLane.js` | Receiving-track device: plays one lane (Kick/Bass) of the sequencer with the same Group, sends that lane's CC locks as MIDI CCs and modulates the parameters mapped to them |
+| `device/kbLane.amxd` + `kbLane.js` | Receiving-track device: plays one lane (Kick/Bass) of the sequencer with the same Group (holding early-sent notes 25 ms so they land on the grid), sends that lane's CC locks as MIDI CCs and modulates the parameters mapped to them |
 | `src/kbLane.js` | kbLane's CC slot mapping (device view and Push) |
 | `docs/push3-notes.md` | Confirmed Push 3 control names and pad orientation |
 | `tools/build.py` | Bundles src/ into device/ and generates the .amxd/.maxpat files |
@@ -103,10 +103,11 @@ events in a `[coll]`, and sends them through `makenote` → `midiformat` →
 `midiout`. The script keeps the coll filled 4 steps ahead (≈400 ms at
 150 BPM) and refreshes it on every edit.
 
-Lanes reach other tracks through **kbLane** (Max `send kb_<group>_<lane>` /
-`receive`), not MIDI From routing. Give each kbSequencer its own **Group**
-(a duplicated track keeps the same Group — change it). The sequencer's own
-track output still carries both lanes on channels 1 and 2.
+Lanes reach other tracks through **kbLane** (Max `send` / `receive`), not
+MIDI From routing. Give each kbSequencer its own **Group** (a duplicated
+track keeps the same Group — change it). The sequencer's own track output
+still carries both lanes on channels 1 and 2. Lane timing: see **Lane
+timing (v0.26)** below.
 
 What plays: trigs on the kick lane (channel 1, note 60 = C3) and bass lane
 (channel 2, the step's note), skipping muted steps, applying probability,
@@ -561,6 +562,30 @@ does:
   deletes any extra banks (e.g. an older bank list from a saved Set).
 - Live 12 is unchanged: takeover follows the selected track, banks on
   display buttons 3–8 and the jog wheel.
+
+## Lane timing (v0.26) ✅
+
+MIDI sent to a device on **another track** and played there lands on that
+track's audio-buffer edges: up to one buffer late (10.7 ms at 512 samples /
+48 kHz), in a repeating pattern (measured: the sequencer's own output was
+on the grid, kbLane's slid later step by step and snapped back). A
+`[pipe]` on the receiving track, however, places notes on the exact sample.
+So:
+
+- Every step, kbSequencer sends the lanes' **next** step (notes, CC locks,
+  bass bends) **25 ms early** on `kbLanesLead`; kbLane holds it 25 ms in a
+  `[pipe]` and it plays on the grid. The script fills a second coll for
+  this; the step after Live's loop end is the loop start (Live's `loop`,
+  `loop_start`, `loop_length`).
+- A step that couldn't be sent early (the **first step after Play**, a
+  jump) goes out at once on `kbLanesNow`, unheld. Each tick checks that a
+  step never goes both ways.
+- Known: the first note after Play is still about 25 ms late on the lanes
+  (expected at most about a buffer; not fully explained yet). Edits reach
+  the lanes one step later than the sequencer's own output.
+- 25 ms covers buffers up to 1024 samples at 44.1 kHz.
+- kbSequencer and kbLane **must be the same version**: an older kbLane
+  listens on the old channel and plays nothing.
 
 ## Next (probable): 8 tracks — not started
 
